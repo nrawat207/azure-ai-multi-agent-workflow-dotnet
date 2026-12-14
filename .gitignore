@@ -1,0 +1,35 @@
+## .NET / Visual Studio
+bin/
+obj/
+[Dd]ebug/
+[Rr]elease/
+*.user
+*.suo
+*.userprefs
+.vs/
+.idea/
+*.log
+TestResults/
+coverage/
+*.trx
+*.coverage
+*.cobertura.xml
+publish/
+
+## Secrets & local configuration (never commit)
+appsettings.Local.json
+appsettings.*.local.json
+*.pfx
+.env
+.env.*
+secrets.json
+
+## Azure / Bicep / azd
+.azure/
+*.parameters.local.json
+infra/**/*.json
+!infra/**/bicepconfig.json
+
+## OS
+.DS_Store
+Thumbs.db

@@ -1,0 +1,116 @@
+# Reusable deployment stage: Bicep what-if -> deploy -> revision check -> health verification -> smoke test.
+parameters:
+  - name: stageName
+    type: string
+  - name: displayName
+    type: string
+  - name: dependsOn
+    type: string
+  - name: environmentName
+    type: string
+    displayName: Azure DevOps Environment (use it to attach approvals and checks)
+  - name: azureServiceConnection
+    type: string
+  - name: variableGroup
+    type: string
+  - name: bicepParameterFile
+    type: string
+  - name: runSmokeTest
+    type: boolean
+    default: true
+
+stages:
+  - stage: ${{ parameters.stageName }}
+    displayName: ${{ parameters.displayName }}
+    dependsOn: ${{ parameters.dependsOn }}
+    condition: succeeded()
+    variables:
+      - group: ${{ parameters.variableGroup }}
+    jobs:
+      - deployment: Deploy
+        displayName: Deploy infrastructure and app
+        environment: ${{ parameters.environmentName }}
+        strategy:
+          runOnce:
+            deploy:
+              steps:
+                - checkout: self
+                  fetchDepth: 1
+
+                - task: AzureCLI@2
+                  displayName: Bicep what-if
+                  inputs:
+                    azureSubscription: ${{ parameters.azureServiceConnection }}
+                    scriptType: bash
+                    scriptLocation: inlineScript
+                    inlineScript: |
+                      set -euo pipefail
+                      az deployment group what-if \
+                        --name "app-$(Build.BuildId)" \
+                        --resource-group "$(AZURE_RESOURCE_GROUP)" \
+                        --parameters ${{ parameters.bicepParameterFile }}
+                  env:
+                    DEPLOY_APP: 'true'
+                    IMAGE_TAG: $(Build.BuildId)
+
+                - task: AzureCLI@2
+                  displayName: Bicep deploy (creates a new Container App revision for image $(Build.BuildId))
+                  name: deployInfra
+                  inputs:
+                    azureSubscription: ${{ parameters.azureServiceConnection }}
+                    scriptType: bash
+                    scriptLocation: inlineScript
+                    inlineScript: |
+                      set -euo pipefail
+                      az deployment group create \
+                        --name "app-$(Build.BuildId)" \
+                        --resource-group "$(AZURE_RESOURCE_GROUP)" \
+                        --parameters ${{ parameters.bicepParameterFile }} \
+                        --query "properties.outputs" -o json > "$(Agent.TempDirectory)/outputs.json"
+                      fqdn=$(jq -r '.containerAppFqdn.value' "$(Agent.TempDirectory)/outputs.json")
+                      app=$(jq -r '.containerAppName.value' "$(Agent.TempDirectory)/outputs.json")
+                      echo "##vso[task.setvariable variable=appFqdn;isOutput=true]${fqdn}"
+                      echo "##vso[task.setvariable variable=appName;isOutput=true]${app}"
+                      echo "##vso[task.setvariable variable=appFqdn]${fqdn}"
+                      echo "##vso[task.setvariable variable=appName]${app}"
+                  env:
+                    DEPLOY_APP: 'true'
+                    IMAGE_TAG: $(Build.BuildId)
+
+                - task: AzureCLI@2
+                  displayName: Show Container App revisions
+                  inputs:
+                    azureSubscription: ${{ parameters.azureServiceConnection }}
+                    scriptType: bash
+                    scriptLocation: inlineScript
+                    inlineScript: |
+                      set -euo pipefail
+                      az extension add --name containerapp --upgrade --only-show-errors
+                      az containerapp revision list \
+                        --name "$(appName)" \
+                        --resource-group "$(AZURE_RESOURCE_GROUP)" \
+                        --query "[].{revision:name, active:properties.active, healthy:properties.healthState, traffic:properties.trafficWeight, created:properties.createdTime}" \
+                        --output table
+
+                - script: |
+                    set -euo pipefail
+                    echo "Verifying https://$(appFqdn)/health/ready"
+                    curl --fail --silent --show-error \
+                      --retry 12 --retry-delay 15 --retry-all-errors --max-time 20 \
+                      "https://$(appFqdn)/health/ready"
+                    echo
+                    curl --fail --silent --show-error --max-time 20 "https://$(appFqdn)/health/live"
+                    echo
+                  displayName: Verify health endpoints
+
+                - ${{ if eq(parameters.runSmokeTest, true) }}:
+                    - script: |
+                        set -euo pipefail
+                        payload='{"message":"I was charged twice for invoice INV-20418. Please check my billing.","correlationId":"pipeline-$(Build.BuildId)"}'
+                        response=$(curl --fail --silent --show-error --max-time 90 \
+                          -H "Content-Type: application/json" -d "$payload" \
+                          "https://$(appFqdn)/api/workflows/evaluate")
+                        echo "$response" | jq '{outcome, traceId, triage: .triage.category, steps: [.steps[].agentName]}'
+                        echo "$response" | jq -e '.steps | length >= 1' > /dev/null
+                        echo "$response" | jq -e '.traceId | length == 32' > /dev/null
+                      displayName: End-to-end smoke test (Triage -> Compliance)

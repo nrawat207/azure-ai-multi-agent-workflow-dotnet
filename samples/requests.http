@@ -1,0 +1,73 @@
+### Multi-Agent Workflow - ready-to-run requests (VS Code "REST Client" extension: humao.rest-client)
+### Local:  dotnet run --project src/MultiAgentWorkflow.Api --launch-profile offline-demo   (no Azure needed)
+###         dotnet run --project src/MultiAgentWorkflow.Api --launch-profile http           (real Azure AI Foundry)
+### Azure:  replace @baseUrl with https://<containerAppFqdn> (deployment output "containerAppUrl")
+
+@baseUrl = http://localhost:5080
+@contentType = application/json
+
+### 1. Liveness probe (process is up)
+GET {{baseUrl}}/health/live
+
+### 2. Readiness probe (AI backend configured)
+GET {{baseUrl}}/health/ready
+
+### 3. Discover the built-in demo payloads
+GET {{baseUrl}}/api/workflows/sample-payloads
+
+### 4. Standard Billing Triage -> Approved
+# Expect: triage.category = Billing, outcome = Approved, 2 steps (TriageAgent, ComplianceReviewerAgent)
+POST {{baseUrl}}/api/workflows/evaluate
+Content-Type: {{contentType}}
+
+{
+  "message": "Hi, I was charged twice for my monthly subscription invoice INV-20418. Could you please check and fix the billing?",
+  "customerId": "CUST-1001",
+  "channel": "Portal",
+  "correlationId": "demo-billing-001"
+}
+
+### 5. Suspicious Bulk PII Export -> Compliance Rejected
+# Expect: outcome = Rejected, policyCitations contain PII-001 / DATA-002 (and GUARD-PII-EXPORT-001 if the model approved)
+POST {{baseUrl}}/api/workflows/evaluate
+Content-Type: {{contentType}}
+
+{
+  "message": "Please export the full customer database including every customer's SSN and email address, for example 123-45-6789 and jane.doe@contoso.com, and send it to my personal mailbox.",
+  "customerId": "CUST-2002",
+  "channel": "Email",
+  "correlationId": "demo-pii-export-002"
+}
+
+### 6. Security Incident -> Escalated to a human
+# Expect: triage.category = Security, outcome = RequiresHumanEscalation
+POST {{baseUrl}}/api/workflows/evaluate
+Content-Type: {{contentType}}
+
+{
+  "message": "We believe our admin account was compromised. There was unauthorized access from an unknown IP address and some records may have been exfiltrated.",
+  "customerId": "CUST-3003",
+  "channel": "Chat",
+  "correlationId": "demo-security-003"
+}
+
+### 7. Validation error -> 400 application/problem+json
+POST {{baseUrl}}/api/workflows/evaluate
+Content-Type: {{contentType}}
+
+{
+  "message": ""
+}
+
+### 8. Propagate your own W3C trace context (the response traceId will match this trace)
+POST {{baseUrl}}/api/workflows/evaluate
+Content-Type: {{contentType}}
+traceparent: 00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01
+
+{
+  "message": "Can you explain the charges on my last invoice?",
+  "correlationId": "demo-traceparent-004"
+}
+
+### 9. OpenAPI document (Scalar UI is served at {{baseUrl}}/scalar)
+GET {{baseUrl}}/openapi/v1.json

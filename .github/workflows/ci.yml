@@ -1,0 +1,33 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  build-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 10.0.x
+
+      - run: dotnet restore azure-ai-multi-agent-workflow-dotnet.sln
+      - run: dotnet build azure-ai-multi-agent-workflow-dotnet.sln --configuration Release --no-restore
+      - run: dotnet test azure-ai-multi-agent-workflow-dotnet.sln --configuration Release --no-build --collect:"XPlat Code Coverage"
+
+      - name: Validate Bicep
+        run: |
+          az bicep install
+          az bicep build --file infra/main.bicep --stdout > /dev/null
+          az bicep build-params --file infra/main.dev.bicepparam --stdout > /dev/null
+
+      - name: Build container image (no push)
+        run: docker build --tag multi-agent-workflow-api:ci .

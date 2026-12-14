@@ -1,0 +1,149 @@
+# Azure DevOps multi-stage pipeline
+#   CI (build/test/IaC validation) -> BuildImage (ACR push) -> DeployDev (Bicep what-if + deploy + health verification)
+# Authentication uses an Azure Resource Manager service connection backed by Workload Identity Federation (OIDC).
+# See docs/azure-devops-setup.md for one-time setup of the service connection and variable group.
+
+name: $(Date:yyyyMMdd)$(Rev:.r)
+
+trigger:
+  branches:
+    include:
+      - main
+  paths:
+    exclude:
+      - docs/**
+      - '**/*.md'
+
+pr:
+  branches:
+    include:
+      - main
+
+pool:
+  vmImage: ubuntu-latest
+
+variables:
+  - name: dotnetSdkVersion
+    value: 10.0.x
+  - name: buildConfiguration
+    value: Release
+  - name: imageName
+    value: multi-agent-workflow-api
+
+stages:
+  # ---------------------------------------------------------------- Stage 1
+  - stage: CI
+    displayName: Build & Test
+    jobs:
+      - job: BuildTest
+        displayName: Restore, build, test, validate Bicep
+        steps:
+          - checkout: self
+            fetchDepth: 1
+
+          - task: UseDotNet@2
+            displayName: Install .NET SDK $(dotnetSdkVersion)
+            inputs:
+              packageType: sdk
+              version: $(dotnetSdkVersion)
+
+          - script: dotnet restore azure-ai-multi-agent-workflow-dotnet.sln
+            displayName: dotnet restore
+
+          - script: dotnet build azure-ai-multi-agent-workflow-dotnet.sln --configuration $(buildConfiguration) --no-restore
+            displayName: dotnet build
+
+          - script: >
+              dotnet test azure-ai-multi-agent-workflow-dotnet.sln
+              --configuration $(buildConfiguration)
+              --no-build
+              --collect:"XPlat Code Coverage"
+              --logger "trx;LogFileName=test-results.trx"
+              --results-directory $(Agent.TempDirectory)/TestResults
+            displayName: dotnet test (with coverage)
+
+          - task: PublishTestResults@2
+            displayName: Publish test results
+            condition: succeededOrFailed()
+            inputs:
+              testResultsFormat: VSTest
+              testResultsFiles: '$(Agent.TempDirectory)/TestResults/**/*.trx'
+              testRunTitle: MultiAgentWorkflow unit and API tests
+
+          - task: PublishCodeCoverageResults@2
+            displayName: Publish code coverage
+            condition: succeededOrFailed()
+            inputs:
+              summaryFileLocation: '$(Agent.TempDirectory)/TestResults/**/coverage.cobertura.xml'
+
+          - script: |
+              set -euo pipefail
+              az bicep install
+              az bicep build --file infra/main.bicep --stdout > /dev/null
+              az bicep build-params --file infra/main.dev.bicepparam --stdout > /dev/null
+            displayName: Validate Bicep (az bicep build)
+
+  # ---------------------------------------------------------------- Stage 2
+  - stage: BuildImage
+    displayName: Container Build & Push
+    dependsOn: CI
+    condition: and(succeeded(), ne(variables['Build.Reason'], 'PullRequest'), eq(variables['Build.SourceBranch'], 'refs/heads/main'))
+    variables:
+      - group: vg-multiagent-dev
+    jobs:
+      - job: BuildPushImage
+        displayName: Ensure registry, build and push image
+        steps:
+          - checkout: self
+            fetchDepth: 1
+
+          - task: AzureCLI@2
+            displayName: Ensure resource group and platform infrastructure (ACR, AI Foundry, observability)
+            inputs:
+              azureSubscription: sc-azure-multiagent-dev
+              scriptType: bash
+              scriptLocation: inlineScript
+              inlineScript: |
+                set -euo pipefail
+                az group create --name "$(AZURE_RESOURCE_GROUP)" --location "$(AZURE_LOCATION)" --output none
+                # deployApp=false creates the registry first so the image exists before the Container App is created.
+                az deployment group create \
+                  --name "platform-$(Build.BuildId)" \
+                  --resource-group "$(AZURE_RESOURCE_GROUP)" \
+                  --parameters infra/main.dev.bicepparam \
+                  --query "properties.outputs.acrName.value" -o tsv > "$(Agent.TempDirectory)/acrName.txt"
+                echo "##vso[task.setvariable variable=acrName]$(cat "$(Agent.TempDirectory)/acrName.txt")"
+              addSpnToEnvironment: false
+            env:
+              DEPLOY_APP: 'false'
+              IMAGE_TAG: $(Build.BuildId)
+
+          - task: AzureCLI@2
+            displayName: Docker build and push to ACR
+            inputs:
+              azureSubscription: sc-azure-multiagent-dev
+              scriptType: bash
+              scriptLocation: inlineScript
+              inlineScript: |
+                set -euo pipefail
+                loginServer=$(az acr show --name "$(acrName)" --query loginServer -o tsv)
+                az acr login --name "$(acrName)"
+                docker build \
+                  --file Dockerfile \
+                  --tag "${loginServer}/$(imageName):$(Build.BuildId)" \
+                  --tag "${loginServer}/$(imageName):latest" \
+                  --label "org.opencontainers.image.revision=$(Build.SourceVersion)" \
+                  .
+                docker push "${loginServer}/$(imageName):$(Build.BuildId)"
+                docker push "${loginServer}/$(imageName):latest"
+
+  # ---------------------------------------------------------------- Stage 3
+  - template: templates/deploy-stage.yml
+    parameters:
+      stageName: DeployDev
+      displayName: Deploy to Dev
+      dependsOn: BuildImage
+      environmentName: multiagent-dev
+      azureServiceConnection: sc-azure-multiagent-dev
+      variableGroup: vg-multiagent-dev
+      bicepParameterFile: infra/main.dev.bicepparam
